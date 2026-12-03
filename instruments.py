@@ -1,17 +1,24 @@
 """
 instruments.py
 ----------------
-Shared GPIB device wrappers used across the lab control scripts:
+Shared device wrappers used across the lab control scripts:
 
   PowerMeter            - Newport 1830-C optical power meter
   PolarizationController - HP/Agilent 8169A polarization controller
+  WaveShaper            - Finisar WaveShaper 4000A over its USB API
 
 Also provides small CSV helpers used by several scripts' logging code.
 """
 
 import csv
+import ctypes
+import math
 import os
+import shutil
+import subprocess
+import tempfile
 import time
+from dataclasses import dataclass
 
 import numpy as np
 import pyvisa
@@ -453,3 +460,848 @@ def set_generation_state(pc, state, offset=DEFAULT_GEN_OFFSET):
     pc.set_pol(offset)
     print(f"Generation set to {state}: QWP={qwp}, HWP={hwp}, POL={offset}")
     return qwp, hwp
+
+
+# ============================================================
+# WaveShaper (Finisar 4000A)
+# ============================================================
+
+C_NM_THZ = 299792.458
+WSP_GRID_THZ = 0.001
+WSP_TWO_PI = 2.0 * math.pi
+
+_RETRYABLE_RC = {-16, -20, -21, -35, -39}
+
+
+class WaveShaperError(RuntimeError):
+    """Raised when the WaveShaper API returns a non-success result code."""
+
+    def __init__(self, message, rc=None):
+        super().__init__(message)
+        self.rc = rc
+
+
+@dataclass
+class Passband:
+    """One spectral window in nm, with attenuation and phase in turns."""
+
+    center_nm: float
+    width_nm: float
+    atten_db: float = 0.0
+    phase_turns: float = 0.0
+
+
+def nm_to_thz(wavelength_nm):
+    wavelength_nm = float(wavelength_nm)
+    if wavelength_nm <= 0.0:
+        raise ValueError(f"Wavelength must be positive, got {wavelength_nm}")
+    return C_NM_THZ / wavelength_nm
+
+
+def turns_to_rad(turns):
+    return (float(turns) % 1.0) * WSP_TWO_PI
+
+
+def _band_edges_thz(band):
+    if band.width_nm <= 0.0:
+        raise ValueError(f"Passband width must be positive, got {band.width_nm} nm")
+    lo_nm = band.center_nm - band.width_nm / 2.0
+    hi_nm = band.center_nm + band.width_nm / 2.0
+    if lo_nm <= 0.0:
+        raise ValueError(
+            f"Passband {band.center_nm} nm +/- {band.width_nm / 2.0} nm "
+            f"reaches a non-positive wavelength"
+        )
+    f_lo = round(nm_to_thz(hi_nm), 3)
+    f_hi = round(nm_to_thz(lo_nm), 3)
+    if f_hi < f_lo:
+        f_lo, f_hi = f_hi, f_lo
+    return f_lo, f_hi, lo_nm, hi_nm
+
+
+def _check_band(band, label, f_start_thz, f_stop_thz):
+    if not math.isfinite(float(band.atten_db)):
+        raise ValueError(f"{label}: attenuation is not finite")
+    if not math.isfinite(float(band.phase_turns)):
+        raise ValueError(f"{label}: phase is not finite")
+    if not 0.0 <= band.atten_db <= 30.0:
+        raise ValueError(
+            f"{label}: attenuation {band.atten_db} dB is outside the "
+            f"calibrated range 0-30 dB"
+        )
+
+    f_lo, f_hi, lo_nm, hi_nm = _band_edges_thz(band)
+    width_ghz = (f_hi - f_lo) * 1000.0
+    if width_ghz < 10.0 - 1e-6:
+        raise ValueError(
+            f"{label}: {width_ghz:.2f} GHz wide, below the WaveShaper's "
+            f"10 GHz minimum per port"
+        )
+    if width_ghz < 25.0:
+        print(
+            f"  [WaveShaper] warning: {label} is {width_ghz:.1f} GHz wide; "
+            f"edges are ~10 GHz, so the effective shape will be rounded"
+        )
+    if f_lo < f_start_thz - 1e-9 or f_hi > f_stop_thz + 1e-9:
+        raise ValueError(
+            f"{label}: {lo_nm:.4f}-{hi_nm:.4f} nm "
+            f"({f_lo:.3f}-{f_hi:.3f} THz) is outside the profile range "
+            f"{f_start_thz:.3f}-{f_stop_thz:.3f} THz"
+        )
+    return f_lo, f_hi, lo_nm, hi_nm
+
+
+def _wsp_grid(f_start_thz, f_stop_thz):
+    f_start_thz = round(float(f_start_thz), 3)
+    f_stop_thz = round(float(f_stop_thz), 3)
+    if f_stop_thz <= f_start_thz:
+        raise ValueError(
+            f"Profile range must increase, got {f_start_thz} to {f_stop_thz} THz"
+        )
+    n = int(round((f_stop_thz - f_start_thz) / WSP_GRID_THZ))
+    return np.round(f_start_thz + WSP_GRID_THZ * np.arange(n + 1), 3)
+
+
+def _wsp_text(freqs, atten, phase, ports):
+    return "\n".join(
+        f"{freqs[i]:.3f}\t{atten[i]:.3f}\t{phase[i]:.6f}\t{int(ports[i])}"
+        for i in range(len(freqs))
+    ) + "\n"
+
+
+def build_two_band_wsp(band1, band2, f_start_thz, f_stop_thz, port):
+    """
+    Builds WSP text with two passbands on `port` and every other frequency
+    blocked (port 0). Widths are in nm; phase is in turns of 2*pi.
+    """
+    port = int(port)
+    if port not in (1, 2, 3, 4):
+        raise ValueError(f"Port must be 1-4, got {port}")
+
+    f_start_thz = round(float(f_start_thz), 3)
+    f_stop_thz = round(float(f_stop_thz), 3)
+    b1 = _check_band(band1, "band 1", f_start_thz, f_stop_thz)
+    b2 = _check_band(band2, "band 2", f_start_thz, f_stop_thz)
+
+    first, second = (b1, b2) if b1[0] <= b2[0] else (b2, b1)
+    gap_thz = second[0] - first[1]
+    if gap_thz < -1e-9:
+        raise ValueError(
+            f"Passbands overlap: band 1 {b1[2]:.4f}-{b1[3]:.4f} nm, "
+            f"band 2 {b2[2]:.4f}-{b2[3]:.4f} nm"
+        )
+    if gap_thz < 0.010:
+        print(
+            f"  [WaveShaper] warning: passbands are separated by only "
+            f"{gap_thz * 1000.0:.1f} GHz; expect edge coupling"
+        )
+
+    freqs = _wsp_grid(f_start_thz, f_stop_thz)
+    atten = np.zeros(len(freqs))
+    phase = np.zeros(len(freqs))
+    ports = np.zeros(len(freqs), dtype=int)
+
+    for band, edges in ((band1, b1), (band2, b2)):
+        f_lo, f_hi = edges[0], edges[1]
+        mask = (freqs >= f_lo - 1e-9) & (freqs <= f_hi + 1e-9)
+        atten[mask] = band.atten_db
+        phase[mask] = turns_to_rad(band.phase_turns)
+        ports[mask] = port
+
+    return _wsp_text(freqs, atten, phase, ports)
+
+
+def build_block_wsp(f_start_thz, f_stop_thz):
+    """Builds WSP text that blocks the whole profile range (port 0)."""
+    freqs = _wsp_grid(f_start_thz, f_stop_thz)
+    atten = np.zeros(len(freqs))
+    phase = np.zeros(len(freqs))
+    ports = np.zeros(len(freqs), dtype=int)
+    return _wsp_text(freqs, atten, phase, ports)
+
+
+def find_api_directory(api_dir=None):
+    """
+    Returns the folder holding wsapi.dll/wsapi.so, or None. Checks an
+    explicit path, WAVESHAPER_API_DIR, then the usual WaveManager folders.
+    """
+    candidates = []
+    if api_dir:
+        candidates.append(api_dir)
+    env_dir = os.environ.get("WAVESHAPER_API_DIR")
+    if env_dir:
+        candidates.append(env_dir)
+    if os.name == "nt":
+        for var, default in (
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ):
+            base = os.environ.get(var, default)
+            candidates.append(os.path.join(base, "WaveManager", "waveshaper", "api"))
+            candidates.append(
+                os.path.join(base, "Finisar", "WaveManager", "waveshaper", "api")
+            )
+            candidates.append(os.path.join(base, "WaveManager", "api"))
+    else:
+        candidates.extend(
+            ["/usr/lib", "/usr/local/lib", "/opt/WaveManager/waveshaper/api"]
+        )
+
+    seen = set()
+    for folder in candidates:
+        if not folder:
+            continue
+        folder = os.path.abspath(folder)
+        if folder in seen:
+            continue
+        seen.add(folder)
+        for name in ("wsapi.dll", "wsapi.so", "libwsapi.so"):
+            if os.path.isfile(os.path.join(folder, name)):
+                return folder
+    return None
+
+
+def find_wsutil():
+    """Returns the wsutil executable, checking PATH then WaveManager folders."""
+    exe = shutil.which("wsutil") or shutil.which("wsutil.exe")
+    if exe:
+        return exe
+
+    candidates = []
+    if os.name == "nt":
+        for var, default in (
+            ("ProgramFiles", r"C:\Program Files"),
+            ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+        ):
+            base = os.environ.get(var, default)
+            for parts in (
+                ("WaveManager", "bin"),
+                ("WaveManager",),
+                ("WaveManager", "waveshaper"),
+                ("Finisar", "WaveManager", "bin"),
+            ):
+                candidates.append(os.path.join(base, *(parts + ("wsutil.exe",))))
+    else:
+        candidates.extend(
+            [
+                "/usr/bin/wsutil",
+                "/usr/local/bin/wsutil",
+                "/opt/WaveManager/bin/wsutil",
+            ]
+        )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def _add_dll_directory(folder):
+    if folder and os.name == "nt" and hasattr(os, "add_dll_directory"):
+        try:
+            os.add_dll_directory(folder)
+        except OSError:
+            pass
+
+
+def list_connected_waveshapers(api_dir=None):
+    """
+    Returns (serial_numbers, source). Tries wsapi first, then wsutil --list.
+    An empty list does not prove the unit is absent on older firmware.
+    """
+    folder = find_api_directory(api_dir)
+    paths = []
+    if folder is not None:
+        paths.append(
+            os.path.join(folder, "wsapi.dll" if os.name == "nt" else "wsapi.so")
+        )
+        paths.append(os.path.join(folder, "libwsapi.so"))
+    paths.append("wsapi.dll" if os.name == "nt" else "wsapi.so")
+
+    errors = []
+    for path in paths:
+        if os.path.isabs(path) and not os.path.isfile(path):
+            continue
+        try:
+            _add_dll_directory(folder)
+            lib = ctypes.CDLL(path)
+            fn = lib.ws_list_devices
+            fn.restype = ctypes.c_int
+            fn.argtypes = [ctypes.POINTER(ctypes.c_char), ctypes.c_int]
+            buf = ctypes.create_string_buffer(4096)
+            rc = fn(buf, len(buf))
+            if int(rc) == 0:
+                raw = buf.value.decode("utf-8", errors="replace")
+                serials = [
+                    part.strip()
+                    for part in raw.replace("\n", ";").split(";")
+                    if part.strip() and " " not in part.strip()
+                ]
+                return serials, f"wsapi ({path})"
+            errors.append(f"{path}: rc={int(rc)}")
+        except Exception as exc:
+            errors.append(f"{path}: {exc}")
+
+    wsutil = find_wsutil()
+    if wsutil:
+        kwargs = dict(capture_output=True, text=True, errors="replace", timeout=60)
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000
+            )
+        try:
+            result = subprocess.run([wsutil, "--list"], **kwargs)
+            raw = ((result.stdout or "") + (result.stderr or "")).strip()
+            if result.returncode == 0:
+                serials = [
+                    part.strip()
+                    for part in raw.replace("\n", ";").split(";")
+                    if part.strip() and " " not in part.strip()
+                ]
+                return serials, "wsutil --list"
+            errors.append(f"wsutil --list: exit {result.returncode}: {raw}")
+        except Exception as exc:
+            errors.append(f"wsutil --list: {exc}")
+
+    return [], "none (" + "; ".join(errors) + ")"
+
+
+class _CtypesBackend:
+    def __init__(self, config, name, logger=None, api_dir=None):
+        self.config = config
+        self.name = name
+        self.logger = logger
+        self.api_dir = api_dir
+        self.lib = None
+        self.is_open = False
+
+    def _log(self, message):
+        if self.logger is not None:
+            self.logger(f"  [WaveShaper] {message}")
+
+    def _load_library(self):
+        folder = find_api_directory(self.api_dir)
+        candidates = []
+        if folder is not None:
+            candidates.append(
+                os.path.join(folder, "wsapi.dll" if os.name == "nt" else "wsapi.so")
+            )
+            candidates.append(os.path.join(folder, "libwsapi.so"))
+        candidates.append("wsapi.dll" if os.name == "nt" else "wsapi.so")
+
+        errors = []
+        lib = None
+        for path in candidates:
+            if os.path.isabs(path) and not os.path.isfile(path):
+                continue
+            try:
+                _add_dll_directory(folder)
+                lib = ctypes.CDLL(path)
+                break
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+
+        if lib is None:
+            raise WaveShaperError(
+                "Could not load wsapi.dll/wsapi.so. Set API_DIR or "
+                "WAVESHAPER_API_DIR to the folder that holds it. "
+                + "; ".join(errors)
+            )
+
+        c_int = ctypes.c_int
+        c_char_p = ctypes.c_char_p
+        c_float = ctypes.c_float
+        p_float = ctypes.POINTER(c_float)
+        p_int = ctypes.POINTER(c_int)
+        p_char = ctypes.POINTER(ctypes.c_char)
+
+        bindings = {
+            "ws_create_waveshaper": (c_int, [c_char_p, c_char_p]),
+            "ws_open_waveshaper": (c_int, [c_char_p]),
+            "ws_close_waveshaper": (c_int, [c_char_p]),
+            "ws_delete_waveshaper": (c_int, [c_char_p]),
+            "ws_load_profile": (c_int, [c_char_p, c_char_p]),
+            "ws_get_sno": (c_int, [c_char_p, p_char, c_int]),
+            "ws_get_frequencyrange": (c_int, [c_char_p, p_float, p_float]),
+            "ws_get_portcount": (c_int, [c_char_p, p_int]),
+            "ws_get_profile": (c_int, [c_char_p, p_char, p_int]),
+            "ws_send_command": (c_int, [c_char_p, c_char_p, p_char, p_int]),
+            "ws_list_devices": (c_int, [p_char, c_int]),
+            "ws_get_result_description": (c_char_p, [c_int]),
+            "ws_get_version": (c_char_p, []),
+        }
+        essential = {
+            "ws_create_waveshaper",
+            "ws_open_waveshaper",
+            "ws_delete_waveshaper",
+            "ws_load_profile",
+            "ws_get_result_description",
+        }
+        for symbol, (restype, argtypes) in bindings.items():
+            try:
+                fn = getattr(lib, symbol)
+            except AttributeError as exc:
+                if symbol in essential:
+                    raise WaveShaperError(
+                        f"{path} does not export {symbol}"
+                    ) from exc
+                continue
+            fn.restype = restype
+            fn.argtypes = argtypes
+        return lib
+
+    def _require(self, symbol):
+        if not hasattr(self.lib, symbol):
+            raise WaveShaperError(
+                f"The installed wsapi does not provide {symbol}"
+            )
+
+    def _describe(self, rc):
+        try:
+            raw = self.lib.ws_get_result_description(int(rc))
+        except Exception:
+            raw = None
+        if not raw:
+            return "no description"
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace").strip()
+        return str(raw).strip()
+
+    def _check(self, rc, what):
+        rc = int(rc)
+        if rc == 0:
+            return
+        raise WaveShaperError(
+            f"{what} failed: rc={rc} ({self._describe(rc)})", rc=rc
+        )
+
+    def open(self):
+        if self.is_open:
+            return
+        if self.lib is None:
+            self.lib = self._load_library()
+        config = self.config.encode("utf-8")
+        name = self.name.encode("utf-8")
+        rc = self.lib.ws_create_waveshaper(name, config)
+        self._check(rc, "ws_create_waveshaper")
+        rc = self.lib.ws_open_waveshaper(name)
+        if int(rc) != 0:
+            try:
+                self.lib.ws_delete_waveshaper(name)
+            except Exception:
+                pass
+            self._check(rc, "ws_open_waveshaper")
+        self.is_open = True
+        self._log(f"connected as {self.name}")
+
+    def close(self):
+        if self.is_open and self.lib is not None:
+            try:
+                self.lib.ws_delete_waveshaper(self.name.encode("utf-8"))
+            except Exception:
+                pass
+        self.is_open = False
+
+    def load(self, text):
+        if not self.is_open:
+            raise WaveShaperError("WaveShaper is not open")
+        rc = self.lib.ws_load_profile(
+            self.name.encode("utf-8"), text.encode("utf-8")
+        )
+        self._check(rc, "ws_load_profile")
+
+    def sno(self):
+        self._require("ws_get_sno")
+        buf = ctypes.create_string_buffer(128)
+        rc = self.lib.ws_get_sno(self.name.encode("utf-8"), buf, len(buf))
+        self._check(rc, "ws_get_sno")
+        return buf.value.decode("utf-8", errors="replace").strip()
+
+    def frequency_range(self):
+        self._require("ws_get_frequencyrange")
+        start = ctypes.c_float()
+        stop = ctypes.c_float()
+        rc = self.lib.ws_get_frequencyrange(
+            self.name.encode("utf-8"),
+            ctypes.byref(start),
+            ctypes.byref(stop),
+        )
+        self._check(rc, "ws_get_frequencyrange")
+        return float(start.value), float(stop.value)
+
+    def port_count(self):
+        self._require("ws_get_portcount")
+        count = ctypes.c_int()
+        rc = self.lib.ws_get_portcount(
+            self.name.encode("utf-8"), ctypes.byref(count)
+        )
+        self._check(rc, "ws_get_portcount")
+        return int(count.value)
+
+    def version(self):
+        self._require("ws_get_version")
+        raw = self.lib.ws_get_version()
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", errors="replace").strip()
+        return str(raw).strip()
+
+    def read_profile(self):
+        self._require("ws_get_profile")
+        size = ctypes.c_int(4 * 1024 * 1024)
+        buf = ctypes.create_string_buffer(size.value)
+        for _ in range(4):
+            rc = self.lib.ws_get_profile(
+                self.name.encode("utf-8"), buf, ctypes.byref(size)
+            )
+            if int(rc) == -9:
+                size = ctypes.c_int(max(size.value * 2, 8192))
+                buf = ctypes.create_string_buffer(size.value)
+                continue
+            self._check(rc, "ws_get_profile")
+            return buf.value.decode("utf-8", errors="replace")
+        raise WaveShaperError("ws_get_profile did not fit in the buffer")
+
+    def send_command(self, cmd):
+        if not self.is_open:
+            raise WaveShaperError("WaveShaper is not open")
+        self._require("ws_send_command")
+        buf = ctypes.create_string_buffer(8192)
+        size = ctypes.c_int(len(buf))
+        rc = self.lib.ws_send_command(
+            self.name.encode("utf-8"),
+            cmd.encode("utf-8"),
+            buf,
+            ctypes.byref(size),
+        )
+        self._check(rc, "ws_send_command")
+        return buf.value.decode("utf-8", errors="replace")
+
+
+class _WsutilBackend:
+    def __init__(self, config, name, logger=None, api_dir=None):
+        self.config = config
+        self.name = name
+        self.logger = logger
+        self.wsutil = find_wsutil()
+        self.is_open = False
+        self._version = None
+
+    def _log(self, message):
+        if self.logger is not None:
+            self.logger(f"  [WaveShaper] {message}")
+
+    def _run(self, args, label):
+        if not self.wsutil:
+            raise WaveShaperError("wsutil was not found on PATH")
+        kwargs = dict(capture_output=True, text=True, errors="replace", timeout=180)
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NO_WINDOW", 0x08000000
+            )
+        try:
+            result = subprocess.run([self.wsutil] + list(args), **kwargs)
+        except Exception as exc:
+            raise WaveShaperError(f"{label}: could not run wsutil: {exc}") from exc
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        if result.returncode != 0 or "error" in output.lower():
+            raise WaveShaperError(
+                f"{label} failed (exit {result.returncode}): {output}"
+            )
+        return output
+
+    def open(self):
+        if not self.wsutil:
+            raise WaveShaperError("wsutil was not found on PATH")
+        if not os.path.isfile(self.config):
+            raise WaveShaperError(f"WaveShaper config not found: {self.config}")
+        self._version = self._run([self.config, "--fwver"], "wsutil --fwver")
+        self.is_open = True
+        self._log("connected via wsutil")
+
+    def close(self):
+        self.is_open = False
+
+    def load(self, text):
+        if not self.is_open:
+            raise WaveShaperError("WaveShaper is not open")
+        handle, path = tempfile.mkstemp(suffix=".wsp", text=True)
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8", newline="") as profile:
+                profile.write(text)
+            self._run([self.config, "-l", path], "wsutil -l")
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def sno(self):
+        return None
+
+    def frequency_range(self):
+        return None
+
+    def port_count(self):
+        return None
+
+    def version(self):
+        return self._version
+
+    def read_profile(self):
+        return None
+
+    def send_command(self, cmd):
+        raise WaveShaperError(
+            "Raw commands are not supported by the wsutil backend"
+        )
+
+
+class WaveShaper:
+    """
+    Controls a Finisar WaveShaper through the vendor API (ctypes) or the
+    wsutil command line. The vendor library is loaded lazily, so importing
+    instruments.py never requires it to be installed.
+    """
+
+    def __init__(self, wsconfig, name=None, backend="auto", api_dir=None,
+                 logger=None, reconnect_per_load=True, settle_s=0.0,
+                 max_retries=1, retry_wait_s=1.0):
+        if not wsconfig:
+            raise ValueError("wsconfig path is required")
+        self.wsconfig = os.path.abspath(wsconfig)
+        self.backend = backend
+        self.api_dir = api_dir
+        self.logger = logger
+        self.reconnect_per_load = reconnect_per_load
+        self.settle_s = settle_s
+        self.max_retries = max_retries
+        self.retry_wait_s = retry_wait_s
+
+        base = os.path.splitext(os.path.basename(self.wsconfig))[0] or "waveshaper"
+        base = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base)
+        self._base_name = name or f"ws_{base}"
+        self._generation = 0
+        self._backend = None
+        self._backend_name = None
+        self._open = False
+        self._freq_range = None
+        self._port_count = None
+        self._sno = None
+        self._version = None
+
+    @property
+    def backend_name(self):
+        return self._backend_name
+
+    def _log(self, message):
+        if self.logger is not None:
+            self.logger(message)
+
+    def _next_name(self):
+        self._generation += 1
+        return f"{self._base_name}_{os.getpid()}_{self._generation}"
+
+    def _make_backend(self, name):
+        kinds = [self.backend] if self.backend != "auto" else ["ctypes", "wsutil"]
+        failures = []
+        for kind in kinds:
+            backend = None
+            try:
+                if kind == "ctypes":
+                    backend = _CtypesBackend(
+                        self.wsconfig, name, logger=self.logger, api_dir=self.api_dir
+                    )
+                elif kind == "wsutil":
+                    backend = _WsutilBackend(
+                        self.wsconfig, name, logger=self.logger, api_dir=self.api_dir
+                    )
+                else:
+                    raise WaveShaperError(f"Unknown backend {kind!r}")
+                backend.open()
+                return kind, backend
+            except Exception as exc:
+                failures.append(f"{kind}: {exc}")
+                if backend is not None:
+                    try:
+                        backend.close()
+                    except Exception:
+                        pass
+        raise WaveShaperError(
+            "Could not open the WaveShaper. Tried " + "; ".join(failures)
+        )
+
+    def open(self, open_retries=3):
+        if self._open:
+            return self
+        if not os.path.isfile(self.wsconfig):
+            raise WaveShaperError(
+                f"WaveShaper config not found: {self.wsconfig}. Point at the "
+                f"unit's .wsconfig file, or create it with: "
+                f"wsutil --sno <SN> --rconfig {self.wsconfig}"
+            )
+
+        last_error = None
+        attempts = max(1, int(open_retries))
+        for attempt in range(1, attempts + 1):
+            try:
+                kind, backend = self._make_backend(self._next_name())
+                self._backend = backend
+                self._backend_name = kind
+                self._open = True
+                self._sno = _safe_call(backend.sno)
+                frequency_range = _safe_call(backend.frequency_range)
+                if frequency_range is not None:
+                    frequency_range = (
+                        round(frequency_range[0], 3),
+                        round(frequency_range[1], 3),
+                    )
+                self._freq_range = frequency_range
+                self._port_count = _safe_call(backend.port_count)
+                self._version = _safe_call(backend.version)
+                details = [f"backend={kind}"]
+                if self._sno:
+                    details.append(f"SN={self._sno}")
+                if self._version:
+                    details.append(f"version={self._version}")
+                if self._freq_range:
+                    details.append(
+                        f"range={self._freq_range[0]:.3f}-"
+                        f"{self._freq_range[1]:.3f} THz"
+                    )
+                if self._port_count:
+                    details.append(f"ports={self._port_count}")
+                self._log("WaveShaper ready: " + ", ".join(details))
+                return self
+            except Exception as exc:
+                last_error = exc
+                self.close()
+                if attempt < attempts:
+                    time.sleep(self.retry_wait_s)
+
+        raise WaveShaperError(
+            f"Could not open the WaveShaper after {attempts} attempt(s): "
+            f"{last_error}"
+        ) from last_error
+
+    def close(self):
+        backend = self._backend
+        self._backend = None
+        self._open = False
+        if backend is not None:
+            try:
+                backend.close()
+            except Exception:
+                pass
+
+    def get_sno(self):
+        if not self._open:
+            self.open()
+        return self._sno
+
+    def version(self):
+        if not self._open:
+            self.open()
+        return self._version
+
+    def frequency_range(self):
+        if not self._open:
+            self.open()
+        return self._freq_range
+
+    def port_count(self):
+        if not self._open:
+            self.open()
+        return self._port_count
+
+    def load_wsp_text(self, text):
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("WSP text is empty")
+        if not self._open:
+            self.open()
+
+        attempts = max(1, int(self.max_retries) + 1)
+        last_error = None
+        for attempt in range(attempts):
+            try:
+                self._backend.load(text)
+                if self.settle_s:
+                    time.sleep(self.settle_s)
+                if self.reconnect_per_load:
+                    self.close()
+                return
+            except Exception as exc:
+                last_error = exc
+                rc = getattr(exc, "rc", None)
+                retryable = rc is None or rc in _RETRYABLE_RC
+                self.close()
+                if attempt + 1 < attempts and retryable:
+                    time.sleep(self.retry_wait_s)
+                    continue
+                raise
+        raise last_error
+
+    def _resolve_range(self, f_start_thz, f_stop_thz):
+        if f_start_thz is not None and f_stop_thz is not None:
+            return round(float(f_start_thz), 3), round(float(f_stop_thz), 3)
+        if self._freq_range is not None:
+            return self._freq_range
+        raise ValueError(
+            "Device frequency range is unknown (the wsutil backend cannot "
+            "report it). Pass f_start_thz and f_stop_thz explicitly."
+        )
+
+    def load_two_passbands(self, *, center1_nm, width1_nm, atten1_db, phase1_turns,
+                           center2_nm, width2_nm, atten2_db, phase2_turns,
+                           port, f_start_thz=None, f_stop_thz=None,
+                           save_path=None):
+        """
+        Builds and loads two passbands on one port. Everything outside the
+        two bands is blocked. Widths are in nm; phase is in turns.
+        """
+        band1 = Passband(center1_nm, width1_nm, atten1_db, phase1_turns)
+        band2 = Passband(center2_nm, width2_nm, atten2_db, phase2_turns)
+
+        if not self._open:
+            self.open()
+        f_start, f_stop = self._resolve_range(f_start_thz, f_stop_thz)
+        if self._port_count is not None and int(port) > self._port_count:
+            raise ValueError(
+                f"Port {port} requested but the unit reports "
+                f"{self._port_count} ports"
+            )
+
+        text = build_two_band_wsp(band1, band2, f_start, f_stop, port)
+        for index, band in enumerate((band1, band2), start=1):
+            f_lo, f_hi, lo_nm, hi_nm = _band_edges_thz(band)
+            self._log(
+                f"band {index}: {band.center_nm:.4f} nm +/- "
+                f"{band.width_nm / 2.0:.4f} nm ({lo_nm:.4f}-{hi_nm:.4f} nm, "
+                f"{f_lo:.3f}-{f_hi:.3f} THz), {band.atten_db:.2f} dB, "
+                f"{band.phase_turns:.4f} turns = "
+                f"{turns_to_rad(band.phase_turns):.6f} rad, port {int(port)}"
+            )
+
+        if save_path:
+            ensure_folder_for_file(save_path)
+            with open(save_path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self._log(f"saved WSP: {save_path}")
+
+        self.load_wsp_text(text)
+        return text
+
+    def read_profile(self):
+        if not self._open:
+            self.open()
+        return self._backend.read_profile()
+
+    def send_command(self, cmd):
+        if not self._open:
+            self.open()
+        return self._backend.send_command(cmd)
+
+
+def _safe_call(fn):
+    try:
+        return fn()
+    except Exception:
+        return None
