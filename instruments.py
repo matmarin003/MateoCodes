@@ -632,16 +632,25 @@ def find_api_directory(api_dir=None):
     if env_dir:
         candidates.append(env_dir)
     if os.name == "nt":
+        is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
         for var, default in (
             ("ProgramFiles", r"C:\Program Files"),
             ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
         ):
             base = os.environ.get(var, default)
-            candidates.append(os.path.join(base, "WaveManager", "waveshaper", "api"))
-            candidates.append(
-                os.path.join(base, "Finisar", "WaveManager", "waveshaper", "api")
+            installs = (
+                os.path.join(base, "Finisar", "WaveManager", "waveshaper"),
+                os.path.join(base, "WaveManager", "waveshaper"),
+                os.path.join(base, "Finisar", "WaveManager"),
+                os.path.join(base, "WaveManager"),
             )
-            candidates.append(os.path.join(base, "WaveManager", "api"))
+            for install in installs:
+                if is_64:
+                    candidates.append(os.path.join(install, "api", "lib", "amd64"))
+                    candidates.append(os.path.join(install, "bin", "amd64"))
+                    candidates.append(os.path.join(install, "api", "amd64"))
+                candidates.append(os.path.join(install, "api"))
+                candidates.append(os.path.join(install, "bin"))
     else:
         candidates.extend(
             ["/usr/lib", "/usr/local/lib", "/opt/WaveManager/waveshaper/api"]
@@ -663,6 +672,10 @@ def find_api_directory(api_dir=None):
 
 def find_wsutil():
     """Returns the wsutil executable, checking PATH then WaveManager folders."""
+    explicit = os.environ.get("WAVESHAPER_WSUTIL")
+    if explicit and os.path.isfile(explicit):
+        return explicit
+
     exe = shutil.which("wsutil") or shutil.which("wsutil.exe")
     if exe:
         return exe
@@ -675,10 +688,14 @@ def find_wsutil():
         ):
             base = os.environ.get(var, default)
             for parts in (
+                ("Finisar", "WaveManager", "waveshaper", "bin"),
+                ("WaveManager", "waveshaper", "bin"),
+                ("Finisar", "WaveManager", "waveshaper", "bin", "amd64"),
+                ("WaveManager", "waveshaper", "bin", "amd64"),
+                ("Finisar", "WaveManager", "bin"),
                 ("WaveManager", "bin"),
                 ("WaveManager",),
-                ("WaveManager", "waveshaper"),
-                ("Finisar", "WaveManager", "bin"),
+                ("Finisar", "WaveManager", "waveshaper"),
             ):
                 candidates.append(os.path.join(base, *(parts + ("wsutil.exe",))))
     else:
