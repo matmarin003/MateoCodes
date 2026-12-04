@@ -611,6 +611,29 @@ def build_two_band_wsp(band1, band2, f_start_thz, f_stop_thz, port):
     return _wsp_text(freqs, atten, phase, ports)
 
 
+def build_passband_wsp(band, f_start_thz, f_stop_thz, port):
+    """Builds WSP text with one passband on `port`; everything else blocked."""
+    port = int(port)
+    if port not in (1, 2, 3, 4):
+        raise ValueError(f"Port must be 1-4, got {port}")
+
+    f_start_thz = round(float(f_start_thz), 3)
+    f_stop_thz = round(float(f_stop_thz), 3)
+    edges = _check_band(band, "passband", f_start_thz, f_stop_thz)
+
+    freqs = _wsp_grid(f_start_thz, f_stop_thz)
+    atten = np.zeros(len(freqs))
+    phase = np.zeros(len(freqs))
+    ports = np.zeros(len(freqs), dtype=int)
+
+    mask = (freqs >= edges[0] - 1e-9) & (freqs <= edges[1] + 1e-9)
+    atten[mask] = band.atten_db
+    phase[mask] = turns_to_rad(band.phase_turns)
+    ports[mask] = port
+
+    return _wsp_text(freqs, atten, phase, ports)
+
+
 def build_block_wsp(f_start_thz, f_stop_thz):
     """Builds WSP text that blocks the whole profile range (port 0)."""
     freqs = _wsp_grid(f_start_thz, f_stop_thz)
@@ -1296,6 +1319,42 @@ class WaveShaper:
                 f"{band.phase_turns:.4f} turns = "
                 f"{turns_to_rad(band.phase_turns):.6f} rad, port {int(port)}"
             )
+
+        if save_path:
+            ensure_folder_for_file(save_path)
+            with open(save_path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            self._log(f"saved WSP: {save_path}")
+
+        self.load_wsp_text(text)
+        return text
+
+    def load_passband(self, center_nm, width_nm, atten_db, phase_turns,
+                      port=1, f_start_thz=None, f_stop_thz=None,
+                      save_path=None):
+        """
+        Builds and loads a single passband, blocking everything else.
+        Width is in nm; phase is in turns of 2*pi.
+        """
+        band = Passband(center_nm, width_nm, atten_db, phase_turns)
+        if not self._open:
+            self.open()
+        f_start, f_stop = self._resolve_range(f_start_thz, f_stop_thz)
+        if self._port_count is not None and int(port) > self._port_count:
+            raise ValueError(
+                f"Port {port} requested but the unit reports "
+                f"{self._port_count} ports"
+            )
+
+        text = build_passband_wsp(band, f_start, f_stop, port)
+        f_lo, f_hi, lo_nm, hi_nm = _band_edges_thz(band)
+        self._log(
+            f"passband: {band.center_nm:.4f} nm +/- "
+            f"{band.width_nm / 2.0:.4f} nm ({lo_nm:.4f}-{hi_nm:.4f} nm, "
+            f"{f_lo:.3f}-{f_hi:.3f} THz), {band.atten_db:.2f} dB, "
+            f"{band.phase_turns:.6f} turns = "
+            f"{turns_to_rad(band.phase_turns):.6f} rad, port {int(port)}"
+        )
 
         if save_path:
             ensure_folder_for_file(save_path)
