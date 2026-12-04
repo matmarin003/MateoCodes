@@ -24,8 +24,8 @@ from instruments import (
     turns_to_rad,
 )
 
-WSCONFIG = r"C:\path\to\snXXXX.wsconfig"
-API_DIR = None
+WSCONFIG = r"C:\Users\lqian\AppData\Roaming\WaveManager\wsconfig\SN201664.wsconfig"
+API_DIR = API_DIR = r"C:\Program Files (x86)\Finisar\WaveManager\waveshaper\api\lib\amd64"
 BACKEND = "auto"
 
 PORT = 1
