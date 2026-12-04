@@ -44,15 +44,19 @@ def main():
 
     phase_turns = PHASE_TURNS
     try:
-        ws.load_passband(
-            CENTER_NM,
-            WIDTH_NM,
-            ATTEN_DB,
-            phase_turns,
-            port=PORT,
-            f_start_thz=F_START_THZ,
-            f_stop_thz=F_STOP_THZ,
-        )
+        try:
+            ws.load_passband(
+                CENTER_NM,
+                WIDTH_NM,
+                ATTEN_DB,
+                phase_turns,
+                port=PORT,
+                f_start_thz=F_START_THZ,
+                f_stop_thz=F_STOP_THZ,
+            )
+        except Exception as exc:
+            print(f"Startup load failed: {exc}")
+            return 1
         print(
             f"Applied {phase_turns:.6g} turns "
             f"({turns_to_rad(phase_turns):.6f} rad)"
