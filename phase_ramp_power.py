@@ -54,8 +54,8 @@ N_POINTS = 100
 
 F_START_THZ = None
 F_STOP_THZ = None
-RECONNECT_PER_LOAD = True
-WS_SETTLE_S = 0.2
+RECONNECT_PER_LOAD = False
+WS_SETTLE_S = 0.0
 
 # ============================================================
 # Photodetector / SCPI power meter
@@ -65,7 +65,7 @@ PD_ADDR = 4                 # GPIB0::4
 PD_TIMEOUT_MS = 5000
 PD_WL_NM = CENTER_NM        # calibration wavelength at the passband center
 PD_ROBUST_N = 7             # readings per point (median)
-PD_SETTLE_S = 0.05          # settle between readings
+PD_SETTLE_S = 0.0           # no settle between readings
 PD_POINT_RETRIES = 3        # retries for a whole point
 
 CSV_HEADER = ["n", "phase_turns", "phase_rad", "power_W", "power_dBm", "timestamp"]
@@ -161,8 +161,6 @@ def read_pd_robust(inst, n_reads=PD_ROBUST_N, settle_s=PD_SETTLE_S,
                 inst.clear()
             except Exception:
                 pass
-            if attempt < retries:
-                time.sleep(0.3)
     raise last_err
 
 
